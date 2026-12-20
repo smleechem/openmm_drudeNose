@@ -103,6 +103,8 @@ void DrudeTGNHIntegrator::setMaxDrudeDistance(double distance) {
 void DrudeTGNHIntegrator::initialize(ContextImpl& contextRef) {
     if (owner != NULL && &contextRef.getOwner() != owner)
         throw OpenMMException("This Integrator is already bound to a context");
+    if (getNumNHChains() < 1 || getDrudeStepsPerRealStep() < 1 || getTemperature() <= 0 || getDrudeTemperature() <= 0 || getCouplingTime() <= 0 || getDrudeCouplingTime() <= 0)
+        throw OpenMMException("TGNH requires positive temperatures, coupling times and chain/substep counts");
     const DrudeForce* force = NULL;
     const System& system = contextRef.getSystem();
     isKESumValid = false;
@@ -149,8 +151,12 @@ void DrudeTGNHIntegrator::initialize(ContextImpl& contextRef) {
 
     std::cout << "residue Masses assigned ! \n";
 
-    for (int i = 0; i < numResidues; i++)
+    residueInvMasses.clear();
+    for (int i = 0; i < numResidues; i++) {
+        if (residueMasses[i] <= 0)
+            throw OpenMMException("TGNH requires each molecule to have positive total mass");
         residueInvMasses.push_back(1.0/residueMasses[i]);
+    }
  
     std::cout << "residue inverse Masses assigned ! \n";
     context = &contextRef;
@@ -165,8 +171,7 @@ void DrudeTGNHIntegrator::cleanup() {
 
 void DrudeTGNHIntegrator::stateChanged(State::DataType changed) {
     isKESumValid = false;
-    if (context != NULL)
-        context->calcForcesAndEnergy(true, false);
+    // Force evaluation is deferred to the beginning of step().
 }
 
 vector<string> DrudeTGNHIntegrator::getKernelNames() {
@@ -183,12 +188,10 @@ void DrudeTGNHIntegrator::step(int steps) {
     if (context == NULL)
         throw OpenMMException("This Integrator is not bound to a context!");    
     for (int i = 0; i < steps; ++i) {
-        if (context->updateContextState())
-            context->calcForcesAndEnergy(true, false);
-        else if (context->getLastForceGroups() >= 0)
-            context->calcForcesAndEnergy(true, false);
-
-        kernel.getAs<IntegrateDrudeTGNHStepKernel>().execute(*context, *this);
+        const bool invalidated = context->updateContextState();
+        // External energy-only queries can overwrite the force buffer.
+        const bool refresh = i == 0 || invalidated || context->getLastForceGroups() != getIntegrationForceGroups();
+        kernel.getAs<IntegrateDrudeTGNHStepKernel>().execute(*context, *this, refresh);
         isKESumValid = true;
     }
 }

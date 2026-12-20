@@ -37,7 +37,7 @@ using namespace OpenMM;
 extern "C" OPENMM_EXPORT void registerPlatforms() {
 }
 
-extern "C" OPENMM_EXPORT void registerKernelFactories() {
+static void registerLocalTGNHKernelFactories() {
     try {
         Platform& platform = Platform::getPlatformByName("CUDA");
         CudaDrudeTGNHKernelFactory* factory = new CudaDrudeTGNHKernelFactory();
@@ -48,6 +48,10 @@ extern "C" OPENMM_EXPORT void registerKernelFactories() {
     }
 }
 
+extern "C" OPENMM_EXPORT void registerKernelFactories() {
+    registerLocalTGNHKernelFactories();
+}
+
 extern "C" OPENMM_EXPORT void registerDrudeTGNHCudaKernelFactories() {
     try {
         Platform::getPlatformByName("CUDA");
@@ -55,7 +59,7 @@ extern "C" OPENMM_EXPORT void registerDrudeTGNHCudaKernelFactories() {
     catch (...) {
         Platform::registerPlatform(new CudaPlatform());
     }
-    registerKernelFactories();
+    registerLocalTGNHKernelFactories();
 }
 
 KernelImpl* CudaDrudeTGNHKernelFactory::createKernelImpl(std::string name, const Platform& platform, ContextImpl& context) const {

@@ -231,7 +231,7 @@ void testForceEnergyConsistency() {
     
     // Simulate it and check that force and energy remain consistent.
     
-    DrudeTGNHIntegrator integ(temperature, 50.0, temperatureDrude, 50.0, 0.001, false);
+    DrudeTGNHIntegrator integ(temperature, 50.0, temperatureDrude, 50.0, 0.001, 20, 1, false);
     Platform& platform = Platform::getPlatformByName("CUDA");
     Context context(system, integ, platform);
     context.setPositions(positions);

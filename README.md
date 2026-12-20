@@ -1,3 +1,24 @@
+# Modern OpenMM build and CUDA optimization
+
+This update targets modern OpenMM CUDA APIs while retaining the TgNH thermostat equations and Python class name. The experimental source used for the reported benchmark was tested with OpenMM `8.6.1.dev-b399af4` on Linux. This streamlined PR candidate removes the unselected kick-fusion experiment and must be rebuilt and revalidated before merge.
+
+## Installation and optimized mode
+
+Activate an environment with matching OpenMM C++/SWIG headers, Python 3, CMake >= 3.19, SWIG, a C++17 compiler, and a CUDA toolkit. The following replaces the plugin in that environment, not OpenMM itself. Use a test environment for validation.
+
+```bash
+bash install.sh --cuda-only
+export TGNH_CHAIN_BACKEND=cpu
+export TGNH_KERNEL_MODE=fused
+export TGNH_TRIM_KE=1
+```
+
+Set these variables before constructing a Context. The CPU baseline remains the default for compatibility; unset the variables to use it. The GPU chain backend remains experimental and is not part of the reported optimization. The first-kick fusion experiment is not included. Mass parameters are calculated on demand as before.
+
+See [validation/benchmark_results.md](validation/benchmark_results.md) for measured performance and validation scope. The legacy build instructions below are retained for historical reference; use the modern installation above instead. Reference-platform support remains limited; custom temperature-group and thermostat-state serialization/checkpoint limitations are not resolved by this update.
+
+---
+
 OpenMM Temperature Grouped Drude Dual Nose-Hoover Integrator Plugin
 =====================
 

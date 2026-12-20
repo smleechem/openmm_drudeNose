@@ -34,7 +34,7 @@
 
 #include "openmm/DrudeTGNHKernels.h"
 #include "ReferencePlatform.h"
-#include "RealVec.h"
+#include "openmm/Vec3.h"
 #include <utility>
 #include <vector>
 
@@ -66,7 +66,7 @@ public:
      * @param context        the context in which to execute this kernel
      * @param integrator     the DrudeTGNHIntegrator this kernel is being used for
      */
-    void execute(ContextImpl& context, const DrudeTGNHIntegrator& integrator);
+    void execute(ContextImpl& context, const DrudeTGNHIntegrator& integrator, bool refreshForces);
     /**
      * Compute the kinetic energy.
      * 

@@ -35,6 +35,7 @@
 #include "openmm/DrudeTGNHKernels.h"
 #include "CudaContext.h"
 #include "CudaArray.h"
+#include <memory>
 
 namespace OpenMM {
 
@@ -45,7 +46,7 @@ namespace OpenMM {
 class CudaIntegrateDrudeTGNHStepKernel : public IntegrateDrudeTGNHStepKernel {
 public:
     CudaIntegrateDrudeTGNHStepKernel(std::string name, const Platform& platform, CudaContext& cu) :
-            IntegrateDrudeTGNHStepKernel(name, platform), cu(cu), normalParticles(NULL), pairParticles(NULL), vscaleFactors(NULL), particleResId(NULL), particlesInResidues(NULL), comVelm(NULL), normVelm(NULL), kineticEnergies(NULL) {
+            IntegrateDrudeTGNHStepKernel(name, platform), cu(cu), normalParticles(NULL), pairParticles(NULL), vscaleFactors(NULL), particleResId(NULL), particleTempGroup(NULL), particlesInResidues(NULL), residueMembers(NULL), comVelm(NULL), normVelm(NULL), kineticEnergyBuffer(NULL), kineticEnergies(NULL), reorderDirty(std::make_shared<bool>(true)) {
     }
     ~CudaIntegrateDrudeTGNHStepKernel();
     /**
@@ -62,7 +63,7 @@ public:
      * @param context        the context in which to execute this kernel
      * @param integrator     the DrudeTGNHIntegrator this kernel is being used for
      */
-    void execute(ContextImpl& context, const DrudeTGNHIntegrator& integrator);
+    void execute(ContextImpl& context, const DrudeTGNHIntegrator& integrator, bool refreshForces);
     /**
      * Compute the kinetic energy.
      * 
@@ -72,17 +73,26 @@ public:
      */
     double computeKineticEnergy(ContextImpl& context, const DrudeTGNHIntegrator& integrator, bool isKESumValid);
 private:
-    std::vector<double> propagateNHChain(ContextImpl& context, const DrudeTGNHIntegrator& integrator);
+    void propagateNHChain(ContextImpl& context, const DrudeTGNHIntegrator& integrator);
     void assignVscaleFactors();
+    void refreshAtomMapping();
     CudaContext& cu;
     double prevStepSize, drudekbT, drudeNkbT, realkbT, KESum;
     int drudeDof, numResidues, numParticles;
+    bool gpuChain = false;
+    bool fused = false;
+    bool trimKE = false;
+    CUfunction kernelFusedKE, kernelFusedChain, kernelFusedSumChain;
+    CudaArray *chainMass = nullptr, *chainEta = nullptr, *chainDot = nullptr,
+              *chainAccel = nullptr, *chainTarget = nullptr;
+    CUfunction kernelDeviceChain;
     CudaArray* normalParticles;
     CudaArray* pairParticles;
     CudaArray* vscaleFactors;
     CudaArray* particleResId;
     CudaArray* particleTempGroup;
     CudaArray* particlesInResidues;
+    CudaArray* residueMembers;
     CudaArray* comVelm;
     CudaArray* normVelm;
     CudaArray* kineticEnergyBuffer;
@@ -100,6 +110,8 @@ private:
     std::vector<double>    tempGroupNkbT;
     std::vector<double>    tempGroupVscaleFactors;
     std::vector<double>    vscaleFactorsVec;
+    std::shared_ptr<bool> reorderDirty;
+    std::vector<int> memberOriginal, lastOrder;
     CUfunction kernelVel, kernelPos, hardwallKernel, kernelKE, kernelKESum, kernelChain, kernelNormVel, kernelCOMVel;
 };
 

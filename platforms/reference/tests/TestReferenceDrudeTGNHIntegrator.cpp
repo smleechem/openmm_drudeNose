@@ -71,7 +71,7 @@ void testSinglePair() {
     vector<Vec3> positions(2);
     positions[0] = Vec3(0, 0, 0);
     positions[1] = Vec3(0, 0, 0.01);
-    DrudeTGNHIntegrator integ(temperature, 0.1, temperatureDrude, 0.005, 0.003, 20, 2, false);
+    DrudeTGNHIntegrator integ(temperature, 0.1, temperatureDrude, 0.005, 0.003, 20, 2, false, false);
     integ.setMaxDrudeDistance(maxDistance);
     Platform& platform = Platform::getPlatformByName("Reference");
     Context context(system, integ, platform);
@@ -163,7 +163,7 @@ void testWater() {
     // Simulate it and check the temperature.
     system.addForce(new CMMotionRemover());
     
-    DrudeTGNHIntegrator integ(temperature, 0.1, temperatureDrude, 0.005, 0.0005, 20, 10, false);
+    DrudeTGNHIntegrator integ(temperature, 0.1, temperatureDrude, 0.005, 0.0005, 20, 10, false, false);
     integ.setMaxDrudeDistance(maxDistance);
     Platform& platform = Platform::getPlatformByName("Reference");
     Context context(system, integ, platform);
@@ -231,7 +231,7 @@ void testForceEnergyConsistency() {
     
     // Simulate it and check that force and energy remain consistent.
     
-    DrudeTGNHIntegrator integ(temperature, 50.0, temperatureDrude, 50.0, 0.001, false);
+    DrudeTGNHIntegrator integ(temperature, 50.0, temperatureDrude, 50.0, 0.001, 20, 1, false, false);
     Platform& platform = Platform::getPlatformByName("Reference");
     Context context(system, integ, platform);
     context.setPositions(positions);

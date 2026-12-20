@@ -1,5 +1,5 @@
-from distutils.core import setup
-from distutils.extension import Extension
+from setuptools import setup
+from setuptools import Extension
 import os
 import sys
 import platform
@@ -26,7 +26,7 @@ extension = Extension(name='_drudetgnhplugin',
                      )
 
 setup(name='drudetgnhplugin',
-      version='1.0',
+      version='2.4.0',
       py_modules=['drudetgnhplugin'],
       ext_modules=[extension],
      )

@@ -80,7 +80,7 @@ extern "C" __global__ void sumDrudeKineticEnergies(mixed* __restrict__ normalKE,
  */
 
 extern "C" __global__ void calcCOMVelocities(const mixed4* __restrict__ velm,
-        const int2* __restrict__ particlesInResidues, mixed4* __restrict__ comVelm, bool useCOMTempGroup) {
+        const int2* __restrict__ particlesInResidues, const int* __restrict__ residueMembers, mixed4* __restrict__ comVelm, bool useCOMTempGroup) {
 
     // Get COM velocities
     for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < NUM_RESIDUES; i += blockDim.x*gridDim.x) {
@@ -88,7 +88,7 @@ extern "C" __global__ void calcCOMVelocities(const mixed4* __restrict__ velm,
         if (useCOMTempGroup) {
         mixed comMass = 0.0;
         for (int j = 0; j < particlesInResidues[i].x; j++) {
-            int index = particlesInResidues[i].y + j;
+            int index = residueMembers[particlesInResidues[i].y + j];
             mixed4 velocity = velm[index];
             if (velocity.w != 0) {
                 mixed mass = RECIP(velocity.w);
@@ -213,31 +213,17 @@ extern "C" __global__ void sumNormalizedKineticEnergies(double* __restrict__ kin
             temp[WORK_GROUP_SIZE*i+tid] += kineticEnergyBuffer[index + i];
     }
     __syncthreads();
-    if (tid < 32) {
-        for (unsigned int i=0; i < NUM_TEMP_GROUPS+2; i+=1) temp[WORK_GROUP_SIZE*i+tid] += temp[WORK_GROUP_SIZE*i+tid+32];
-        __syncthreads();
-        if (tid < 16) {
-            for (unsigned int i=0; i < NUM_TEMP_GROUPS+2; i+=1) temp[WORK_GROUP_SIZE*i+tid] += temp[WORK_GROUP_SIZE*i+tid+16];
-        }
-        __syncthreads();
-        if (tid < 8) {
-            for (unsigned int i=0; i < NUM_TEMP_GROUPS+2; i+=1) temp[WORK_GROUP_SIZE*i+tid] += temp[WORK_GROUP_SIZE*i+tid+8];
-        }
-        __syncthreads();
-        if (tid < 4) {
-            for (unsigned int i=0; i < NUM_TEMP_GROUPS+2; i+=1) temp[WORK_GROUP_SIZE*i+tid] += temp[WORK_GROUP_SIZE*i+tid+4];
-        }
-        __syncthreads();
-        if (tid < 2) {
-            for (unsigned int i=0; i < NUM_TEMP_GROUPS+2; i+=1) temp[WORK_GROUP_SIZE*i+tid] += temp[WORK_GROUP_SIZE*i+tid+2];
+    // Every thread participates in every block barrier (including Volta+).
+    for (unsigned int stride = blockDim.x/2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            for (unsigned int g = 0; g < NUM_TEMP_GROUPS+2; ++g)
+                temp[WORK_GROUP_SIZE*g+tid] += temp[WORK_GROUP_SIZE*g+tid+stride];
         }
         __syncthreads();
     }
-    __syncthreads();
     if (tid == 0) {
-        for (unsigned int i=0; i < NUM_TEMP_GROUPS+2; i++) {
-            kineticEnergies[i] = temp[WORK_GROUP_SIZE*i]+temp[WORK_GROUP_SIZE*i+1];
-        }
+        for (unsigned int g = 0; g < NUM_TEMP_GROUPS+2; ++g)
+            kineticEnergies[g] = temp[WORK_GROUP_SIZE*g];
     }
 }
 
@@ -247,7 +233,7 @@ extern "C" __global__ void sumNormalizedKineticEnergies(double* __restrict__ kin
  */
 
 extern "C" __global__ void integrateDrudeTGNHChain(mixed4* __restrict__ velm, const mixed4* __restrict__ normVelm,
-        const int* __restrict__ normalParticles, const int2* __restrict__ pairParticles, const int* __restrict__ particleTempGroup, const mixed* __restrict__ vscaleFactors) {
+        const int* __restrict__ normalParticles, const int2* __restrict__ pairParticles, const int* __restrict__ particleTempGroup, const double* __restrict__ vscaleFactors) {
 
     mixed vscaleCOM = vscaleFactors[NUM_TEMP_GROUPS];
     mixed vscaleDrude = vscaleFactors[NUM_TEMP_GROUPS+1];
@@ -570,5 +556,237 @@ extern "C" __global__ void applyHardWallConstraints(real4* __restrict__ posq, re
                 velm[particles.y] = vel2;
             }
         }
+    }
+}
+
+// Direct port of the v2.1 CPU NH chain update. KE is twice physical KE.
+__device__ inline void tgnhAdvanceGroup(bool drude, int chains, int numDrudeSteps,
+        bool useDrudeChains, double dtc, double realkbT, double drudekbT,
+        double target, const double* etaMass, double* eta, double* etaDot,
+        double* etaDotDot, double ke, double& scale) {
+    double dtc2=dtc/2.0, dtc4=dtc/4.0, dtc8=dtc/8.0;
+    double expfac=1.0;
+    scale=1.0;
+    if (!drude) {
+        if (etaMass[0] <= 0) return;
+        if (etaMass[0]>0) {
+            etaDotDot[0] = (ke - target) / etaMass[0];
+        }
+        for (int iter = 0; iter < numDrudeSteps; iter++) {
+            for (int i = chains-1; i >= 0; i--) {
+                expfac = exp(-dtc8 * etaDot[i+1]);
+                etaDot[i] *= expfac;
+                etaDot[i] += etaDotDot[i] * dtc4;
+                etaDot[i] *= expfac;
+            }
+
+            scale *= exp(-dtc2 * etaDot[0]);
+            ke *= exp(-dtc * etaDot[0]);
+            for (int i = 0; i < chains; i++) {
+                eta[i] += dtc2 * etaDot[i];
+            }
+
+            if (etaMass[0]>0) {
+                etaDotDot[0] = (ke - target) / etaMass[0];
+            }
+
+            etaDot[0] *= expfac;
+            etaDot[0] += etaDotDot[0] * dtc4;
+            etaDot[0] *= expfac;
+            for (int i = 1; i < chains; i++) {
+                expfac = exp(-dtc8 * etaDot[i+1]);
+                etaDot[i] *= expfac;
+                etaDotDot[i] = (etaMass[i-1] * etaDot[i-1] * etaDot[i-1] - realkbT) / etaMass[i];
+                etaDot[i] += etaDotDot[i] * dtc4;
+                etaDot[i] *= expfac;
+            }
+        }
+
+    } else {
+    etaDotDot[0] = (ke - target) / etaMass[0];
+    for (int iter = 0; iter < numDrudeSteps; iter++) {
+        if (useDrudeChains) {
+            for (int i = chains-1; i > 0; i--) {
+                expfac = exp(-dtc8 * etaDot[i+1]);
+                etaDot[i] *= expfac;
+                etaDot[i] += etaDotDot[i] * dtc4;
+                etaDot[i] *= expfac;
+            }
+        }
+        expfac = exp(-dtc8 * etaDot[1]);
+        etaDot[0] *= expfac;
+        etaDot[0] += etaDotDot[0] * dtc4;
+        etaDot[0] *= expfac;
+
+        scale *= exp(-dtc2 * etaDot[0]);
+        ke *= exp(-dtc * etaDot[0]);
+
+        eta[0] += dtc2 * etaDot[0];
+        if (useDrudeChains) {
+            for (int i = 1; i < chains; i++) {
+                eta[i] += dtc2 * etaDot[i];
+            }
+        }
+        etaDotDot[0] = (ke - target) / etaMass[0];
+        etaDot[0] *= expfac;
+        etaDot[0] += etaDotDot[0] * dtc4;
+        etaDot[0] *= expfac;
+        if (useDrudeChains) {
+            for (int i = 1; i < chains; i++) {
+                expfac = exp(-dtc8 * etaDot[i+1]);
+                etaDot[i] *= expfac;
+                etaDotDot[i] = (etaMass[i-1] * etaDot[i-1] * etaDot[i-1] - drudekbT) / etaMass[i];
+                etaDot[i] += etaDotDot[i] * dtc4;
+                etaDot[i] *= expfac;
+            }
+        }
+    }
+
+
+    }
+}
+extern "C" __global__ void propagateTGNHDevice(const double* kineticEnergies,
+        const double* masses, double* positions, double* velocities, double* accelerations,
+        const double* targets, double* scales, int chains, int substeps,
+        int useDrudeChains, double dtc, double realkbT, double drudekbT) {
+    for (int g=blockIdx.x*blockDim.x+threadIdx.x; g<NUM_TEMP_GROUPS+2; g+=blockDim.x*gridDim.x) {
+        tgnhAdvanceGroup(g==NUM_TEMP_GROUPS+1, chains, substeps, useDrudeChains!=0,
+                dtc, realkbT, drudekbT, targets[g], masses+g*chains,
+                positions+g*chains, velocities+g*(chains+1), accelerations+g*chains,
+                kineticEnergies[g], scales[g]);
+    }
+}
+
+// Preserve the original mixed-precision subtraction and reconstruction order.
+__device__ inline mixed4 tgnhRelative(mixed4 v, mixed4 c) {
+    return make_mixed4(v.x-c.x, v.y-c.y, v.z-c.z, v.w);
+}
+extern "C" __global__ void computeFusedTGNHKineticEnergies(const mixed4* __restrict__ comVelm,
+        const mixed4* __restrict__ velm, const int* __restrict__ particleResId, const int* __restrict__ particleTempGroup,
+        const int* __restrict__ normalParticles, const int2* __restrict__ pairParticles,
+        double* __restrict__ kineticEnergyBuffer) {
+
+    unsigned int tid = blockIdx.x*blockDim.x+threadIdx.x;
+    for (int i=0; i < NUM_TEMP_GROUPS+2; i++)
+        kineticEnergyBuffer[tid*(NUM_TEMP_GROUPS+2)+i] = 0;
+
+    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < NUM_RESIDUES; i += blockDim.x*gridDim.x) {
+        mixed4 velocity = comVelm[i];
+        kineticEnergyBuffer[tid*(NUM_TEMP_GROUPS+2)+NUM_TEMP_GROUPS] += (velocity.x*velocity.x + velocity.y*velocity.y + velocity.z*velocity.z)/velocity.w;
+
+    }
+
+    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < NUM_NORMAL_PARTICLES; i += blockDim.x*gridDim.x) {
+        int index = normalParticles[i];
+        mixed4 velocity = tgnhRelative(velm[index], comVelm[particleResId[index]]);
+        if (velocity.w != 0) {
+            kineticEnergyBuffer[tid*(NUM_TEMP_GROUPS+2)+particleTempGroup[index]] += (velocity.x*velocity.x + velocity.y*velocity.y + velocity.z*velocity.z)/velocity.w;
+
+        }
+    }
+
+    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < NUM_PAIRS; i += blockDim.x*gridDim.x) {
+        int2 particles = pairParticles[i];
+        mixed4 velocity1 = tgnhRelative(velm[particles.x], comVelm[particleResId[particles.x]]);
+        mixed4 velocity2 = tgnhRelative(velm[particles.y], comVelm[particleResId[particles.y]]);
+        mixed mass1 = RECIP(velocity1.w);
+        mixed mass2 = RECIP(velocity2.w);
+        mixed invTotalMass = RECIP(mass1+mass2);
+        mixed invReducedMass = (mass1+mass2)*velocity1.w*velocity2.w;
+        mixed mass1fract = invTotalMass*mass1;
+        mixed mass2fract = invTotalMass*mass2;
+        mixed4 cmVel = velocity1*mass1fract+velocity2*mass2fract;
+        mixed4 relVel = velocity2-velocity1;
+
+        kineticEnergyBuffer[tid*(NUM_TEMP_GROUPS+2)+particleTempGroup[particles.x]] += (cmVel.x*cmVel.x + cmVel.y*cmVel.y + cmVel.z*cmVel.z)*(mass1+mass2);
+        kineticEnergyBuffer[tid*(NUM_TEMP_GROUPS+2)+NUM_TEMP_GROUPS+1] += (relVel.x*relVel.x + relVel.y*relVel.y + relVel.z*relVel.z)*RECIP(invReducedMass);
+
+    }
+
+}
+
+extern "C" __global__ void integrateFusedTGNHChain(mixed4* __restrict__ velm, const mixed4* __restrict__ comVelm, const int* __restrict__ particleResId,
+        const int* __restrict__ normalParticles, const int2* __restrict__ pairParticles, const int* __restrict__ particleTempGroup, const double* __restrict__ vscaleFactors) {
+
+    mixed vscaleCOM = vscaleFactors[NUM_TEMP_GROUPS];
+    mixed vscaleDrude = vscaleFactors[NUM_TEMP_GROUPS+1];
+
+    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < NUM_NORMAL_PARTICLES; i += blockDim.x*gridDim.x) {
+        int index = normalParticles[i];
+        mixed4 velocity = velm[index];
+        mixed4 velRel = tgnhRelative(velm[index], comVelm[particleResId[index]]);
+        mixed vscale = vscaleFactors[particleTempGroup[index]];
+        if (velocity.w != 0) {
+            velocity.x = vscale*velRel.x + vscaleCOM*(velocity.x-velRel.x);
+            velocity.y = vscale*velRel.y + vscaleCOM*(velocity.y-velRel.y);
+            velocity.z = vscale*velRel.z + vscaleCOM*(velocity.z-velRel.z);
+            velm[index] = velocity;
+        }
+    }
+
+    for (int i = blockIdx.x*blockDim.x+threadIdx.x; i < NUM_PAIRS; i += blockDim.x*gridDim.x) {
+        int2 particles = pairParticles[i];
+        mixed vscaleCM = vscaleFactors[particleTempGroup[particles.x]];
+        mixed4 velocity1 = velm[particles.x];
+        mixed4 velocity2 = velm[particles.y];
+        mixed4 velRel1 = tgnhRelative(velm[particles.x], comVelm[particleResId[particles.x]]);
+        mixed4 velRel2 = tgnhRelative(velm[particles.y], comVelm[particleResId[particles.y]]);
+        mixed4 velCOM1 = velocity1 - velRel1;
+        mixed4 velCOM2 = velocity2 - velRel2;
+        mixed mass1 = RECIP(velocity1.w);
+        mixed mass2 = RECIP(velocity2.w);
+        mixed invTotalMass = RECIP(mass1+mass2);
+        mixed mass1fract = invTotalMass*mass1;
+        mixed mass2fract = invTotalMass*mass2;
+        mixed4 cmVel = velRel1*mass1fract+velRel2*mass2fract;
+        mixed4 relVel = velRel2-velRel1;
+        cmVel.x = vscaleCM*cmVel.x;
+        cmVel.y = vscaleCM*cmVel.y;
+        cmVel.z = vscaleCM*cmVel.z;
+        relVel.x = vscaleDrude*relVel.x;
+        relVel.y = vscaleDrude*relVel.y;
+        relVel.z = vscaleDrude*relVel.z;
+        velocity1.x = cmVel.x-relVel.x*mass2fract + vscaleCOM*velCOM1.x;
+        velocity1.y = cmVel.y-relVel.y*mass2fract + vscaleCOM*velCOM1.y;
+        velocity1.z = cmVel.z-relVel.z*mass2fract + vscaleCOM*velCOM1.z;
+        velocity2.x = cmVel.x+relVel.x*mass1fract + vscaleCOM*velCOM2.x;
+        velocity2.y = cmVel.y+relVel.y*mass1fract + vscaleCOM*velCOM2.y;
+        velocity2.z = cmVel.z+relVel.z*mass1fract + vscaleCOM*velCOM2.z;
+        velm[particles.x] = velocity1;
+        velm[particles.y] = velocity2;
+    }
+}
+
+extern "C" __global__ void sumAndPropagateTGNH(double* __restrict__ kineticEnergyBuffer, double* __restrict__ kineticEnergies, int bufferSize, const double* masses, double* positions, double* velocities, double* accelerations,
+        const double* targets, double* scales, int chains, int substeps,
+        int useDrudeChains, double dtc, double realkbT, double drudekbT) {
+
+    __shared__ double temp[WORK_GROUP_SIZE*(NUM_TEMP_GROUPS+2)];
+    unsigned int tid = threadIdx.x;
+
+    for (unsigned int i=0; i < NUM_TEMP_GROUPS+2; i++)
+        temp[WORK_GROUP_SIZE*i+tid] = 0;
+    __syncthreads();
+
+    for (unsigned int index = tid*(NUM_TEMP_GROUPS+2); index < bufferSize; index += blockDim.x*(NUM_TEMP_GROUPS+2)) {
+        for (unsigned int i=0; i < NUM_TEMP_GROUPS+2; i++)
+            temp[WORK_GROUP_SIZE*i+tid] += kineticEnergyBuffer[index + i];
+    }
+    __syncthreads();
+
+    for (unsigned int stride = blockDim.x/2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            for (unsigned int g = 0; g < NUM_TEMP_GROUPS+2; ++g)
+                temp[WORK_GROUP_SIZE*g+tid] += temp[WORK_GROUP_SIZE*g+tid+stride];
+        }
+        __syncthreads();
+    }
+    for (int g=tid; g<NUM_TEMP_GROUPS+2; g+=blockDim.x) {
+        double ke = temp[WORK_GROUP_SIZE*g];
+        kineticEnergies[g] = ke;
+        tgnhAdvanceGroup(g==NUM_TEMP_GROUPS+1, chains, substeps, useDrudeChains!=0,
+            dtc, realkbT, drudekbT, targets[g], masses+g*chains,
+            positions+g*chains, velocities+g*(chains+1), accelerations+g*chains,
+            ke, scales[g]);
     }
 }

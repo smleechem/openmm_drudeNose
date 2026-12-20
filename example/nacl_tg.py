@@ -1,7 +1,7 @@
 from __future__ import print_function
-from simtk.openmm.app import *
-from simtk.openmm import *
-from simtk.unit import *
+from openmm.app import *
+from openmm import *
+from openmm.unit import *
 from drudetgnhplugin import *
 from sys import stdout
 from time import gmtime, strftime

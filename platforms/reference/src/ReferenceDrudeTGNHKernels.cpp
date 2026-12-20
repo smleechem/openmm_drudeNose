@@ -47,19 +47,19 @@
 using namespace OpenMM;
 using namespace std;
 
-static vector<RealVec>& extractPositions(ContextImpl& context) {
+static vector<Vec3>& extractPositions(ContextImpl& context) {
     ReferencePlatform::PlatformData* data = reinterpret_cast<ReferencePlatform::PlatformData*>(context.getPlatformData());
-    return *((vector<RealVec>*) data->positions);
+    return *data->positions;
 }
 
-static vector<RealVec>& extractVelocities(ContextImpl& context) {
+static vector<Vec3>& extractVelocities(ContextImpl& context) {
     ReferencePlatform::PlatformData* data = reinterpret_cast<ReferencePlatform::PlatformData*>(context.getPlatformData());
-    return *((vector<RealVec>*) data->velocities);
+    return *data->velocities;
 }
 
-static vector<RealVec>& extractForces(ContextImpl& context) {
+static vector<Vec3>& extractForces(ContextImpl& context) {
     ReferencePlatform::PlatformData* data = reinterpret_cast<ReferencePlatform::PlatformData*>(context.getPlatformData());
-    return *((vector<RealVec>*) data->forces);
+    return *data->forces;
 }
 
 static ReferenceConstraints& extractConstraints(ContextImpl& context) {
@@ -70,13 +70,13 @@ static ReferenceConstraints& extractConstraints(ContextImpl& context) {
 static double computeShiftedKineticEnergy(ContextImpl& context, vector<double>& inverseMasses, double timeShift) {
     const System& system = context.getSystem();
     int numParticles = system.getNumParticles();
-    vector<RealVec>& posData = extractPositions(context);
-    vector<RealVec>& velData = extractVelocities(context);
-    vector<RealVec>& forceData = extractForces(context);
+    vector<Vec3>& posData = extractPositions(context);
+    vector<Vec3>& velData = extractVelocities(context);
+    vector<Vec3>& forceData = extractForces(context);
     
     // Compute the shifted velocities.
     
-    vector<RealVec> shiftedVel(numParticles);
+    vector<Vec3> shiftedVel(numParticles);
     for (int i = 0; i < numParticles; ++i) {
         if (inverseMasses[i] > 0)
             shiftedVel[i] = velData[i]+forceData[i]*(timeShift*inverseMasses[i]);
@@ -102,6 +102,8 @@ ReferenceIntegrateDrudeTGNHStepKernel::~ReferenceIntegrateDrudeTGNHStepKernel() 
 }
 
 void ReferenceIntegrateDrudeTGNHStepKernel::initialize(const System& system, const DrudeTGNHIntegrator& integrator, const DrudeForce& force) {
+    if (integrator.getUseCOMTempGroup() || integrator.getNumTempGroups() != 1)
+        throw OpenMMException("Legacy Reference kernel does not implement TGNH COM or multiple temperature groups; use CUDA, or explicitly disable COM and use one group");
     realDof = 0;
     drudeDof = 0;
     realkbT = BOLTZ * integrator.getTemperature();
@@ -218,10 +220,11 @@ void ReferenceIntegrateDrudeTGNHStepKernel::initialize(const System& system, con
         cout << "realMass1 : " << etaMass[2] << ", drudeQ1 : " << etaMass[3] << "\n";
 }
 
-void ReferenceIntegrateDrudeTGNHStepKernel::execute(ContextImpl& context, const DrudeTGNHIntegrator& integrator) {
-    vector<RealVec>& pos = extractPositions(context);
-    vector<RealVec>& vel = extractVelocities(context);
-    vector<RealVec>& force = extractForces(context);
+void ReferenceIntegrateDrudeTGNHStepKernel::execute(ContextImpl& context, const DrudeTGNHIntegrator& integrator, bool refreshForces) {
+    if (refreshForces) context.calcForcesAndEnergy(true, false, integrator.getIntegrationForceGroups());
+    vector<Vec3>& pos = extractPositions(context);
+    vector<Vec3>& vel = extractVelocities(context);
+    vector<Vec3>& force = extractForces(context);
 
     //cout << "\n Debug: Befor anyting happens; first force element : \n";
     //cout << force[pairParticles[0].first] << "\n";
@@ -251,8 +254,8 @@ void ReferenceIntegrateDrudeTGNHStepKernel::execute(ContextImpl& context, const 
     // Update the particle positions.
     
     int numParticles = particleInvMass.size();
-    vector<RealVec> xPrime(numParticles);
-    RealOpenMM dt = integrator.getStepSize();
+    vector<Vec3> xPrime(numParticles);
+    double dt = integrator.getStepSize();
     for (int i = 0; i < numParticles; i++)
         if (particleInvMass[i] != 0.0)
             xPrime[i] = pos[i]+vel[i]*dt;
@@ -275,7 +278,7 @@ void ReferenceIntegrateDrudeTGNHStepKernel::execute(ContextImpl& context, const 
    // cout << vel[pairParticles[0].first];
     // Record the constrained positions and velocities.
     
-    RealOpenMM dtInv = 1.0/dt;
+    double dtInv = 1.0/dt;
     for (int i = 0; i < numParticles; i++) {
         if (particleInvMass[i] != 0.0) {
             vel[i] = (xPrime[i]-pos[i])*dtInv;
@@ -295,31 +298,31 @@ void ReferenceIntegrateDrudeTGNHStepKernel::execute(ContextImpl& context, const 
 
     // Apply hard wall constraints.
 
-    const RealOpenMM maxDrudeDistance = integrator.getMaxDrudeDistance();
+    const double maxDrudeDistance = integrator.getMaxDrudeDistance();
     if (maxDrudeDistance > 0) {
-        const RealOpenMM hardwallscaleDrude = sqrt(drudekbT);
+        const double hardwallscaleDrude = sqrt(drudekbT);
         for (int i = 0; i < (int) pairParticles.size(); i++) {
             int p1 = pairParticles[i].first;
             int p2 = pairParticles[i].second;
-            RealVec delta = pos[p1]-pos[p2];
-            RealOpenMM r = sqrt(delta.dot(delta));
-            RealOpenMM rInv = 1/r;
+            Vec3 delta = pos[p1]-pos[p2];
+            double r = sqrt(delta.dot(delta));
+            double rInv = 1/r;
             if (rInv*maxDrudeDistance < 1.0) {
                 // The constraint has been violated, so make the inter-particle distance "bounce"
                 // off the hard wall.
                 
                 if (rInv*maxDrudeDistance < 0.5)
                     throw OpenMMException("Drude particle moved too far beyond hard wall constraint");
-                RealVec bondDir = delta*rInv;
-                RealVec vel1 = vel[p1];
-                RealVec vel2 = vel[p2];
-                RealOpenMM mass1 = particleMass[p1];
-                RealOpenMM mass2 = particleMass[p2];
-                RealOpenMM deltaR = r-maxDrudeDistance;
-                RealOpenMM deltaT = dt;
-                RealOpenMM dotvr1 = vel1.dot(bondDir);
-                RealVec vb1 = bondDir*dotvr1;
-                RealVec vp1 = vel1-vb1;
+                Vec3 bondDir = delta*rInv;
+                Vec3 vel1 = vel[p1];
+                Vec3 vel2 = vel[p2];
+                double mass1 = particleMass[p1];
+                double mass2 = particleMass[p2];
+                double deltaR = r-maxDrudeDistance;
+                double deltaT = dt;
+                double dotvr1 = vel1.dot(bondDir);
+                Vec3 vb1 = bondDir*dotvr1;
+                Vec3 vp1 = vel1-vb1;
                 if (mass2 == 0) {
                     // The parent particle is massless, so move only the Drude particle.
 
@@ -328,29 +331,29 @@ void ReferenceIntegrateDrudeTGNHStepKernel::execute(ContextImpl& context, const 
                     if (deltaT > dt)
                         deltaT = dt;
                     dotvr1 = -dotvr1*hardwallscaleDrude/(abs(dotvr1)*sqrt(mass1));
-                    RealOpenMM dr = -deltaR + deltaT*dotvr1;
+                    double dr = -deltaR + deltaT*dotvr1;
                     pos[p1] += bondDir*dr;
                     vel[p1] = vp1 + bondDir*dotvr1;
                 }
                 else {
                     // Move both particles.
 
-                    RealOpenMM invTotalMass = pairInvTotalMass[i];
-                    RealOpenMM dotvr2 = vel2.dot(bondDir);
-                    RealVec vb2 = bondDir*dotvr2;
-                    RealVec vp2 = vel2-vb2;
-                    RealOpenMM vbCMass = (mass1*dotvr1 + mass2*dotvr2)*invTotalMass;
+                    double invTotalMass = pairInvTotalMass[i];
+                    double dotvr2 = vel2.dot(bondDir);
+                    Vec3 vb2 = bondDir*dotvr2;
+                    Vec3 vp2 = vel2-vb2;
+                    double vbCMass = (mass1*dotvr1 + mass2*dotvr2)*invTotalMass;
                     dotvr1 -= vbCMass;
                     dotvr2 -= vbCMass;
                     if (dotvr1 != dotvr2)
                         deltaT = deltaR/abs(dotvr1-dotvr2);
                     if (deltaT > dt)
                         deltaT = dt;
-                    RealOpenMM vBond = hardwallscaleDrude/sqrt(mass1);
+                    double vBond = hardwallscaleDrude/sqrt(mass1);
                     dotvr1 = -dotvr1*vBond*mass2*invTotalMass/abs(dotvr1);
                     dotvr2 = -dotvr2*vBond*mass1*invTotalMass/abs(dotvr2);
-                    RealOpenMM dr1 = -deltaR*mass2*invTotalMass + deltaT*dotvr1;
-                    RealOpenMM dr2 = deltaR*mass1*invTotalMass + deltaT*dotvr2;
+                    double dr1 = -deltaR*mass2*invTotalMass + deltaT*dotvr1;
+                    double dr2 = deltaR*mass1*invTotalMass + deltaT*dotvr2;
                     dotvr1 += vbCMass;
                     dotvr2 += vbCMass;
                     pos[p1] += bondDir*dr1;
@@ -370,7 +373,7 @@ void ReferenceIntegrateDrudeTGNHStepKernel::execute(ContextImpl& context, const 
    // cout << force[pairParticles[0].first];
    // cout << "\n Debug: After applying hard-wall constraints; first vel element : \n";
    // cout << vel[pairParticles[0].first];
-    ReferenceVirtualSites::computePositions(context.getSystem(), pos);
+    context.computeVirtualSites();
     //cout << "\n Debug: After virtualsites::computePositions; first force element : \n";
     ////force = extractForces(context);
     //cout << force[pairParticles[0].first];
@@ -381,7 +384,7 @@ void ReferenceIntegrateDrudeTGNHStepKernel::execute(ContextImpl& context, const 
    // cout << "\n Debug: After virtualsites::computePositions; first vel element : \n";
    // cout << vel[pairParticles[0].first];
 
-    context.calcForcesAndEnergy(true, false);
+    context.calcForcesAndEnergy(true, false, integrator.getIntegrationForceGroups());
     //cout << "\n Debug: After calcForcesAndEnergy; first force element : \n";
     //state = context.getOwner().getState(State::Velocities);
     //veltemp = state.getVelocities();
@@ -425,14 +428,14 @@ void ReferenceIntegrateDrudeTGNHStepKernel::execute(ContextImpl& context, const 
 ------------------------------------------------------------------------- */
 void ReferenceIntegrateDrudeTGNHStepKernel::propagateNHChain(ContextImpl& context, const DrudeTGNHIntegrator& integrator)
 {
-    vector<RealVec>& vel = extractVelocities(context);
+    vector<Vec3>& vel = extractVelocities(context);
 
     int   numDrudeSteps = integrator.getDrudeStepsPerRealStep();
-    const RealOpenMM dt = integrator.getStepSize();
-    const RealOpenMM dtc = dt/numDrudeSteps;      // step size for internal degrees of freedom
-    const RealOpenMM dtc2 = dtc/2.0;
-    const RealOpenMM dtc4 = dtc/4.0;
-    const RealOpenMM dtc8 = dtc/8.0;
+    const double dt = integrator.getStepSize();
+    const double dtc = dt/numDrudeSteps;      // step size for internal degrees of freedom
+    const double dtc2 = dtc/2.0;
+    const double dtc4 = dtc/4.0;
+    const double dtc8 = dtc/8.0;
 
     // compute kinetic energies for each degrees of freedom
     // computeNHKineticEnergy(context);
@@ -451,10 +454,10 @@ void ReferenceIntegrateDrudeTGNHStepKernel::propagateNHChain(ContextImpl& contex
     for (int i = 0; i < (int) pairParticles.size(); i++) {
         int p1 = pairParticles[i].first;
         int p2 = pairParticles[i].second;
-        RealOpenMM mass1fract = pairInvTotalMass[i]/particleInvMass[p1];
-        RealOpenMM mass2fract = pairInvTotalMass[i]/particleInvMass[p2];
-        RealVec cmVel = vel[p1]*mass1fract+vel[p2]*mass2fract;
-        RealVec relVel = vel[p2]-vel[p1];
+        double mass1fract = pairInvTotalMass[i]/particleInvMass[p1];
+        double mass2fract = pairInvTotalMass[i]/particleInvMass[p2];
+        Vec3 cmVel = vel[p1]*mass1fract+vel[p2]*mass2fract;
+        Vec3 relVel = vel[p2]-vel[p1];
         realKE += (cmVel.dot(cmVel))/pairInvTotalMass[i];
         drudeKE += (relVel.dot(relVel))/pairInvReducedMass[i];
     }
@@ -464,10 +467,10 @@ void ReferenceIntegrateDrudeTGNHStepKernel::propagateNHChain(ContextImpl& contex
     //cout << "etaDot[0] : " << etaDot[0] << ", etaDot[1] : " << etaDot[1] << "\n";
 
     // Calculate scaling factor for velocities using multiple Nose-Hoover chain thermostat scheme
-    RealOpenMM scaleReal = 1.0;
-    RealOpenMM scaleDrude = 1.0;
-    RealOpenMM scaleCM = 1.0;
-    RealOpenMM expfac = 1.0;
+    double scaleReal = 1.0;
+    double scaleDrude = 1.0;
+    double scaleCM = 1.0;
+    double expfac = 1.0;
     etaDotDot[0] = (realKE - realNkbT) / etaMass[0];
     etaDotDot[1] = (drudeKE - drudeNkbT) / etaMass[1];
 
@@ -509,14 +512,14 @@ void ReferenceIntegrateDrudeTGNHStepKernel::propagateNHChain(ContextImpl& contex
     //cout << "After NHChain real T : " << realKE/realDof/BOLTZ << ", drude T : " << drudeKE/drudeDof/BOLTZ << "\n";
     //cout << "vscale " << scaleReal << " vscaleDrude " << scaleDrude << "\n";
     //cout << "first velocity : " << veltemp[0] << ", second velocity : " << veltemp[1] << "\n";
-    //vector<RealVec>& force = extractForces(context);
+    //vector<Vec3>& force = extractForces(context);
     //cout << "compare to first velocity : " << vel[0] << ", second velocity : " << vel[1] << "\n";
     //cout << "first force : " << force[0] << ", second force : " << force[1] << "\n";
 
     // Update velocities of ordinary particles.
     for (int i = 0; i < (int) normalParticles.size(); i++) {
         int index = normalParticles[i];
-        RealOpenMM invMass = particleInvMass[index];
+        double invMass = particleInvMass[index];
         if (invMass != 0.0) {
             for (int j = 0; j < 3; j++)
                 vel[index][j] = scaleReal*vel[index][j];
@@ -527,10 +530,10 @@ void ReferenceIntegrateDrudeTGNHStepKernel::propagateNHChain(ContextImpl& contex
     for (int i = 0; i < (int) pairParticles.size(); i++) {
         int p1 = pairParticles[i].first;
         int p2 = pairParticles[i].second;
-        RealOpenMM mass1fract = pairInvTotalMass[i]/particleInvMass[p1];
-        RealOpenMM mass2fract = pairInvTotalMass[i]/particleInvMass[p2];
-        RealVec cmVel = vel[p1]*mass1fract+vel[p2]*mass2fract;
-        RealVec relVel = vel[p2]-vel[p1];
+        double mass1fract = pairInvTotalMass[i]/particleInvMass[p1];
+        double mass2fract = pairInvTotalMass[i]/particleInvMass[p2];
+        Vec3 cmVel = vel[p1]*mass1fract+vel[p2]*mass2fract;
+        Vec3 relVel = vel[p2]-vel[p1];
         scaleCM = scaleReal;
         for (int j = 0; j < 3; j++) {
             cmVel[j] = scaleCM*cmVel[j];
@@ -546,15 +549,15 @@ void ReferenceIntegrateDrudeTGNHStepKernel::propagateNHChain(ContextImpl& contex
 }
 
 void ReferenceIntegrateDrudeTGNHStepKernel::propagateHalfVelocity(ContextImpl& context, const DrudeTGNHIntegrator& integrator) {
-    vector<RealVec>& vel = extractVelocities(context);
-    vector<RealVec>& force = extractForces(context);
+    vector<Vec3>& vel = extractVelocities(context);
+    vector<Vec3>& force = extractForces(context);
 
-    RealOpenMM dt = integrator.getStepSize();
+    double dt = integrator.getStepSize();
 
     // Update velocities of ordinary particles.
     for (int i = 0; i < (int) normalParticles.size(); i++) {
         int index = normalParticles[i];
-        RealOpenMM invMass = particleInvMass[index];
+        double invMass = particleInvMass[index];
         if (invMass != 0.0) {
             for (int j = 0; j < 3; j++)
                 vel[index][j] += 0.5*dt*invMass*force[index][j];
@@ -565,14 +568,14 @@ void ReferenceIntegrateDrudeTGNHStepKernel::propagateHalfVelocity(ContextImpl& c
     for (int i = 0; i < (int) pairParticles.size(); i++) {
         int p1 = pairParticles[i].first;
         int p2 = pairParticles[i].second;
-        RealOpenMM mass1fract = pairInvTotalMass[i]/particleInvMass[p1];
-        RealOpenMM mass2fract = pairInvTotalMass[i]/particleInvMass[p2];
-        RealOpenMM sqrtInvTotalMass = sqrt(pairInvTotalMass[i]);
-        RealOpenMM sqrtInvReducedMass = sqrt(pairInvReducedMass[i]);
-        RealVec cmVel = vel[p1]*mass1fract+vel[p2]*mass2fract;
-        RealVec relVel = vel[p2]-vel[p1];
-        RealVec cmForce = force[p1]+force[p2];
-        RealVec relForce = force[p2]*mass1fract - force[p1]*mass2fract;
+        double mass1fract = pairInvTotalMass[i]/particleInvMass[p1];
+        double mass2fract = pairInvTotalMass[i]/particleInvMass[p2];
+        double sqrtInvTotalMass = sqrt(pairInvTotalMass[i]);
+        double sqrtInvReducedMass = sqrt(pairInvReducedMass[i]);
+        Vec3 cmVel = vel[p1]*mass1fract+vel[p2]*mass2fract;
+        Vec3 relVel = vel[p2]-vel[p1];
+        Vec3 cmForce = force[p1]+force[p2];
+        Vec3 relForce = force[p2]*mass1fract - force[p1]*mass2fract;
         for (int j = 0; j < 3; j++) {
             cmVel[j] += 0.5*dt*pairInvTotalMass[i]*cmForce[j];
             relVel[j] += 0.5*dt*pairInvReducedMass[i]*relForce[j];
@@ -584,5 +587,9 @@ void ReferenceIntegrateDrudeTGNHStepKernel::propagateHalfVelocity(ContextImpl& c
 }
 
 double ReferenceIntegrateDrudeTGNHStepKernel::computeKineticEnergy(ContextImpl& context, const DrudeTGNHIntegrator& integrator, bool isKESumValid) {
-    return computeShiftedKineticEnergy(context, particleInvMass, 0.5*integrator.getStepSize());
+    const auto& velocities = extractVelocities(context);
+    double energy = 0;
+    for (size_t i = 0; i < velocities.size(); ++i)
+        energy += 0.5*particleMass[i]*velocities[i].dot(velocities[i]);
+    return energy;
 }

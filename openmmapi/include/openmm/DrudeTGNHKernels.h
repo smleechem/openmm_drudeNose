@@ -66,7 +66,7 @@ public:
      * @param context        the context in which to execute this kernel
      * @param integrator     the DrudeTGNHIntegrator this kernel is being used for
      */
-    virtual void execute(ContextImpl& context, const DrudeTGNHIntegrator& integrator) = 0;
+    virtual void execute(ContextImpl& context, const DrudeTGNHIntegrator& integrator, bool refreshForces) = 0;
     /**
      * Compute the kinetic energy.
      */

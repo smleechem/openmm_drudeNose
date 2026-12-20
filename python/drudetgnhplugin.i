@@ -1,6 +1,6 @@
 %module drudetgnhplugin
 
-%import(module="simtk.openmm") "swig/OpenMMSwigHeaders.i"
+%import(module="openmm.openmm") "swig/OpenMMSwigHeaders.i"
 %include "swig/typemaps.i"
 
 /*
@@ -25,8 +25,8 @@ namespace std {
 %}
 
 %pythoncode %{
-import simtk.openmm as mm
-import simtk.unit as unit
+import openmm as mm
+import openmm.unit as unit
 %}
 
 /*
@@ -55,11 +55,18 @@ import simtk.unit as unit
 %pythonappend OpenMM::DrudeTGNHIntegrator::getCenterParticle(int index, int& particle) const %{
 %}
 
+%exception {
+    try { $action } catch (const std::exception& e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return NULL;
+    }
+}
+
 namespace OpenMM {
 
 class DrudeTGNHIntegrator : public Integrator {
 public:
-   DrudeTGNHIntegrator(double temperature, double couplingTime, double drudeTemperature, double drudeCouplingTime, double stepSize, int drudeStepsPerRealStep=20, int numNHChains=1, int useDrudeNHChains=True, int useCOMTempGroup=True) ;
+   DrudeTGNHIntegrator(double temperature, double couplingTime, double drudeTemperature, double drudeCouplingTime, double stepSize, int drudeStepsPerRealStep=20, int numNHChains=1, bool useDrudeNHChains=true, bool useCOMTempGroup=true) ;
 
    double getTemperature() const ;
    void setTemperature(double temp) ;
@@ -78,7 +85,7 @@ public:
    void setNumNHChains(int numChains) ;
    int getUseDrudeNHChains() const ;
    void setUseDrudeNHChains(int useDrudeNHChains) ;
-   int getUseCOMTempGroup() const ;
+   bool getUseCOMTempGroup() const ;
    void setUseCOMTempGroup(int useCOMTempGroup) ;
    int getNumTempGroups() const ;
    int addTempGroup() ;
